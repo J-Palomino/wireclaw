@@ -11,9 +11,14 @@
 #include <ESPmDNS.h>
 #include <WiFi.h>
 #include <LittleFS.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <esp_task_wdt.h>
+#include <WiFiClientSecure.h>
 #include "version.h"
 #include "rules.h"
 #include "devices.h"
+#include "usb_hid.h"
 
 /* Externs from main.cpp */
 extern char cfg_wifi_ssid[64];
@@ -32,6 +37,8 @@ extern int  cfg_telegram_cooldown;
 extern bool g_nats_enabled;
 extern bool g_nats_connected;
 extern bool g_telegram_enabled;
+
+extern const char *chatWithLLM(const char *userMessage);
 
 static WebServer server(80);
 
@@ -115,7 +122,7 @@ static void maskSensitive(const char *src, char *dst, int dst_len) {
  *============================================================================*/
 
 static void handleGetConfig() {
-    static char buf[1024];
+    static char buf[768];
     char masked_key[16], masked_pass[16], masked_tg[16];
     maskSensitive(cfg_api_key, masked_key, sizeof(masked_key));
     maskSensitive(cfg_wifi_pass, masked_pass, sizeof(masked_pass));
@@ -131,14 +138,15 @@ static void handleGetConfig() {
         "\"api_base_url\":\"%s\","
         "\"nats_host\":\"%s\","
         "\"nats_port\":\"%d\","
+        "\"timezone\":\"%s\","
         "\"telegram_token\":\"%s\","
         "\"telegram_chat_id\":\"%s\","
-        "\"telegram_cooldown\":\"%d\","
-        "\"timezone\":\"%s\""
+        "\"telegram_cooldown\":\"%d\""
         "}",
         cfg_wifi_ssid, masked_pass, masked_key, cfg_model,
-        cfg_device_name, cfg_api_base_url, cfg_nats_host, cfg_nats_port,
-        masked_tg, cfg_telegram_chat_id, cfg_telegram_cooldown, cfg_timezone);
+        cfg_device_name, cfg_api_base_url,
+        cfg_nats_host, cfg_nats_port, cfg_timezone,
+        masked_tg, cfg_telegram_chat_id, cfg_telegram_cooldown);
 
     server.send(200, "application/json", buf);
 }
@@ -169,14 +177,15 @@ static void handlePostConfig() {
         const char *key;
         char val[128];
     };
-    static Field fields[12];
+    static const int NUM_FIELDS = 12;
+    static Field fields[NUM_FIELDS];
     const char *keys[] = {
         "wifi_ssid", "wifi_pass", "api_key", "model", "device_name",
-        "api_base_url", "nats_host", "nats_port", "telegram_token",
-        "telegram_chat_id", "telegram_cooldown", "timezone"
+        "nats_host", "nats_port", "timezone",
+        "api_base_url", "telegram_token", "telegram_chat_id", "telegram_cooldown"
     };
 
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < NUM_FIELDS; i++) {
         fields[i].key = keys[i];
         fields[i].val[0] = '\0';
 
@@ -198,10 +207,10 @@ static void handlePostConfig() {
     }
 
     f.print("{\n");
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < NUM_FIELDS; i++) {
         f.print("  \""); f.print(fields[i].key); f.print("\": ");
         wcWriteJsonEscaped(f, fields[i].val);
-        if (i < 11) f.print(",");
+        if (i < NUM_FIELDS - 1) f.print(",");
         f.print("\n");
     }
     f.print("}\n");
@@ -276,6 +285,9 @@ static void handleGetStatus() {
     unsigned long mins = (uptime % 3600) / 60;
     unsigned long secs = uptime % 60;
 
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const char *ota_label = running ? running->label : "unknown";
+
     snprintf(buf, sizeof(buf),
         "{"
         "\"version\":\"%s\","
@@ -287,17 +299,17 @@ static void handleGetStatus() {
         "\"wifi_ssid\":\"%s\","
         "\"wifi_ip\":\"%s\","
         "\"wifi_rssi\":%d,"
-        "\"model\":\"%s\","
+        "\"agency\":\"%s\","
         "\"nats\":\"%s\","
-        "\"telegram\":\"%s\""
+        "\"ota_partition\":\"%s\""
         "}",
-        WIRECLAW_VERSION, cfg_device_name,
+        DAISYCLAW_VERSION, cfg_device_name,
         days, hours, mins, secs, uptime,
         ESP.getFreeHeap(), ESP.getHeapSize(),
         cfg_wifi_ssid, WiFi.localIP().toString().c_str(), WiFi.RSSI(),
         cfg_model,
         g_nats_enabled ? (g_nats_connected ? "connected" : "disconnected") : "disabled",
-        g_telegram_enabled ? "enabled" : "disabled");
+        ota_label);
 
     server.send(200, "application/json", buf);
 }
@@ -308,6 +320,66 @@ static void handleReboot() {
     server.send(200, "application/json", "{\"ok\":true,\"message\":\"Rebooting...\"}");
     g_reboot_pending = true;
     g_reboot_at = millis() + 2000; /* 2s: enough for HTTP response to flush */
+}
+
+/*============================================================================
+ * OTA Firmware Update
+ *============================================================================*/
+
+static bool    ota_success  = false;
+static String  ota_error    = "";
+static size_t  ota_received = 0;
+
+static void handleOTAUpload() {
+    HTTPUpload &upload = server.upload();
+
+    if (upload.status == UPLOAD_FILE_START) {
+        ota_success  = false;
+        ota_error    = "";
+        ota_received = 0;
+        Serial.printf("[OTA] Begin: %s\n", upload.filename.c_str());
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+            ota_error = Update.errorString();
+            Serial.printf("[OTA] Begin failed: %s\n", ota_error.c_str());
+        }
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (!ota_error.length()) {
+            esp_task_wdt_reset();
+            if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+                ota_error = Update.errorString();
+                Serial.printf("[OTA] Write failed: %s\n", ota_error.c_str());
+            }
+            ota_received += upload.currentSize;
+        }
+    } else if (upload.status == UPLOAD_FILE_END) {
+        if (!ota_error.length()) {
+            if (Update.end(true)) {
+                ota_success = true;
+                Serial.printf("[OTA] Success: %u bytes\n", ota_received);
+            } else {
+                ota_error = Update.errorString();
+                Serial.printf("[OTA] End failed: %s\n", ota_error.c_str());
+            }
+        }
+    }
+}
+
+static void handleOTAComplete() {
+    static char buf[256];
+    if (ota_success) {
+        snprintf(buf, sizeof(buf),
+            "{\"ok\":true,\"message\":\"Update successful (%u bytes). Rebooting...\"}",
+            (unsigned)ota_received);
+        server.send(200, "application/json", buf);
+        extern bool          g_reboot_pending;
+        extern unsigned long g_reboot_at;
+        g_reboot_pending = true;
+        g_reboot_at = millis() + 2000;
+    } else {
+        snprintf(buf, sizeof(buf),
+            "{\"ok\":false,\"error\":\"%s\"}", ota_error.c_str());
+        server.send(500, "application/json", buf);
+    }
 }
 
 /*============================================================================
@@ -543,12 +615,99 @@ static void handleDeleteDevice() {
 }
 
 /*============================================================================
+ * Chat API
+ *============================================================================*/
+
+static void handleApiChat() {
+    if (!server.hasArg("plain")) {
+        server.send(400, "application/json", "{\"error\":\"no body\"}");
+        return;
+    }
+    char msg[512];
+    if (!wcJsonGetString(server.arg("plain").c_str(), "message", msg, sizeof(msg))) {
+        server.send(400, "application/json", "{\"error\":\"missing message\"}");
+        return;
+    }
+
+    Serial.printf("[WebChat] User: %s\n", msg);
+    const char *response = chatWithLLM(msg);
+    if (!response) response = "(no response)";
+
+    static char resp_buf[4096];
+    char escaped[3072];
+    jsonEscapeBuf(escaped, sizeof(escaped), response);
+    snprintf(resp_buf, sizeof(resp_buf),
+        "{\"ok\":true,\"response\":\"%s\"}", escaped);
+
+    server.send(200, "application/json", resp_buf);
+}
+
+/*============================================================================
+ * HID API
+ *============================================================================*/
+
+static void handleHidType() {
+    if (!server.hasArg("plain")) {
+        server.send(400, "application/json", "{\"error\":\"no body\"}");
+        return;
+    }
+    char text[256];
+    if (!wcJsonGetString(server.arg("plain").c_str(), "text", text, sizeof(text))) {
+        server.send(400, "application/json", "{\"error\":\"missing text\"}");
+        return;
+    }
+    usbHidType(text);
+    server.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleHidPress() {
+    if (!server.hasArg("plain")) {
+        server.send(400, "application/json", "{\"error\":\"no body\"}");
+        return;
+    }
+    char combo[64];
+    if (!wcJsonGetString(server.arg("plain").c_str(), "combo", combo, sizeof(combo))) {
+        server.send(400, "application/json", "{\"error\":\"missing combo\"}");
+        return;
+    }
+    usbHidKeyPress(combo);
+    server.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleHidMouse() {
+    if (!server.hasArg("plain")) {
+        server.send(400, "application/json", "{\"error\":\"no body\"}");
+        return;
+    }
+    const char *b = server.arg("plain").c_str();
+    char dx_s[16], dy_s[16];
+    if (!wcJsonGetString(b, "dx", dx_s, sizeof(dx_s))) { dx_s[0] = '0'; dx_s[1] = '\0'; }
+    if (!wcJsonGetString(b, "dy", dy_s, sizeof(dy_s))) { dy_s[0] = '0'; dy_s[1] = '\0'; }
+    int dx = atoi(dx_s);
+    int dy = atoi(dy_s);
+    usbHidMouseMove(dx, dy, 0);
+    server.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleHidClick() {
+    if (!server.hasArg("plain")) {
+        server.send(400, "application/json", "{\"error\":\"no body\"}");
+        return;
+    }
+    char button[16] = "left";
+    wcJsonGetString(server.arg("plain").c_str(), "button", button, sizeof(button));
+    usbHidMouseClick(button);
+    server.send(200, "application/json", "{\"ok\":true}");
+}
+
+/*============================================================================
  * HTML UI (PROGMEM)
  *============================================================================*/
 
 static const char WEB_CONFIG_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WireClaw Config</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><circle cx='32' cy='22' r='20' fill='none'/><ellipse cx='32' cy='8' rx='5' ry='10' fill='%23fff' stroke='%23222' stroke-width='2'/><ellipse cx='32' cy='8' rx='5' ry='10' fill='%23fff' stroke='%23222' stroke-width='2' transform='rotate(60 32 22)'/><ellipse cx='32' cy='8' rx='5' ry='10' fill='%23fff' stroke='%23222' stroke-width='2' transform='rotate(120 32 22)'/><ellipse cx='32' cy='8' rx='5' ry='10' fill='%23fff' stroke='%23222' stroke-width='2' transform='rotate(180 32 22)'/><ellipse cx='32' cy='8' rx='5' ry='10' fill='%23fff' stroke='%23222' stroke-width='2' transform='rotate(240 32 22)'/><ellipse cx='32' cy='8' rx='5' ry='10' fill='%23fff' stroke='%23222' stroke-width='2' transform='rotate(300 32 22)'/><circle cx='32' cy='22' r='6' fill='%23f0c030' stroke='%23222' stroke-width='2'/><line x1='32' y1='32' x2='32' y2='56' stroke='%23222' stroke-width='3'/><circle cx='38' cy='46' r='3' fill='none' stroke='%23222' stroke-width='2'/><line x1='32' y1='46' x2='35' y2='46' stroke='%23222' stroke-width='2'/><circle cx='26' cy='52' r='2.5' fill='none' stroke='%23222' stroke-width='2'/><line x1='32' y1='52' x2='28.5' y2='52' stroke='%23222' stroke-width='2'/></svg>">
+<title>DaisyClaw</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 :root{
@@ -561,12 +720,14 @@ static const char WEB_CONFIG_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html><html lan
 --mono:"SF Mono","Cascadia Code","Fira Code",Consolas,monospace;
 }
 body{font-family:var(--font);background:var(--bg);color:var(--text);min-height:100vh}
+select{width:100%;padding:0.6rem 0.75rem;background:var(--bg2);border:1px solid var(--border);border-radius:8px;color:var(--text);font-family:var(--mono);font-size:0.85rem;transition:border-color 0.15s}
+select:focus{outline:none;border-color:var(--border-a)}
 .wrap{max-width:640px;margin:0 auto;padding:1rem}
 header{display:flex;align-items:center;gap:0.75rem;margin-bottom:1.5rem}
 header h1{font-size:1.25rem;font-weight:700}
 header .ver{font-family:var(--mono);font-size:0.75rem;color:var(--accent);background:var(--accent-dim);
 border:1px solid var(--border-a);border-radius:9999px;padding:0.2rem 0.6rem}
-nav{display:flex;gap:0.5rem;margin-bottom:1.5rem;border-bottom:1px solid var(--border);padding-bottom:0.5rem}
+nav{display:flex;gap:0.5rem;margin-bottom:1.5rem;border-bottom:1px solid var(--border);padding-bottom:0.5rem;flex-wrap:wrap}
 nav button{background:none;border:none;color:var(--text2);font-family:var(--font);font-size:0.9rem;
 font-weight:500;padding:0.5rem 1rem;cursor:pointer;border-radius:8px 8px 0 0;
 border-bottom:2px solid transparent;transition:all 0.15s}
@@ -629,6 +790,27 @@ padding:0.1rem 0.4rem;border-radius:4px;line-height:1;transition:all 0.15s}
 .spark{display:flex;align-items:flex-end;gap:2px;height:20px;margin-top:4px}
 .spark-bar{width:6px;background:var(--accent);border-radius:1px;min-height:2px}
 .rules-empty{text-align:center;color:var(--text3);padding:2rem 0;font-size:0.9rem}
+.chat-box{display:flex;flex-direction:column;height:400px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.chat-msgs{flex:1;overflow-y:auto;padding:0.75rem;display:flex;flex-direction:column;gap:0.5rem}
+.chat-msg{max-width:85%;padding:0.5rem 0.75rem;border-radius:8px;font-size:0.85rem;line-height:1.5;word-wrap:break-word;white-space:pre-wrap}
+.chat-msg.user{align-self:flex-end;background:var(--accent-dim);color:var(--text);border:1px solid var(--border-a)}
+.chat-msg.assistant{align-self:flex-start;background:var(--bg3);color:var(--text);border:1px solid var(--border)}
+.chat-msg.thinking{align-self:flex-start;background:var(--bg3);color:var(--text3);border:1px solid var(--border);font-style:italic}
+.chat-input{display:flex;gap:0.5rem;padding:0.75rem;border-top:1px solid var(--border)}
+.chat-input input{flex:1;padding:0.5rem 0.75rem;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font-family:var(--mono);font-size:0.85rem}
+.chat-input input:focus{outline:none;border-color:var(--border-a)}
+.hid-section{margin-bottom:1rem}
+.hid-section h3{font-size:0.8rem;color:var(--accent);font-family:var(--mono);text-transform:uppercase;letter-spacing:0.04em;margin-bottom:0.5rem}
+.hid-row{display:flex;gap:0.5rem;margin-bottom:0.5rem}
+.hid-row input{flex:1;padding:0.5rem 0.75rem;background:var(--bg2);border:1px solid var(--border);border-radius:8px;color:var(--text);font-family:var(--mono);font-size:0.85rem}
+.hid-row input:focus{outline:none;border-color:var(--border-a)}
+.quick-btns{display:flex;flex-wrap:wrap;gap:0.4rem;margin-top:0.5rem}
+.quick-btns button{padding:0.35rem 0.7rem;font-size:0.75rem;font-family:var(--mono);background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);cursor:pointer;transition:all 0.15s}
+.quick-btns button:hover{border-color:var(--accent);color:var(--accent)}
+.touchpad{width:200px;height:200px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;margin:0.5rem 0;touch-action:none;cursor:crosshair;display:flex;align-items:center;justify-content:center;color:var(--text3);font-size:0.75rem;font-family:var(--mono);user-select:none}
+.mouse-btns{display:flex;gap:0.5rem;margin-top:0.5rem}
+.mouse-btns button{flex:1;padding:0.5rem;font-size:0.8rem;font-family:var(--mono);background:var(--bg2);border:1px solid var(--border);border-radius:8px;color:var(--text);cursor:pointer;transition:all 0.15s}
+.mouse-btns button:hover{border-color:var(--accent);color:var(--accent)}
 @media(max-width:480px){
 .wrap{padding:0.75rem}
 .card{padding:1rem}
@@ -638,7 +820,7 @@ nav button{padding:0.4rem 0.6rem;font-size:0.8rem}
 </style></head><body>
 <div class="wrap">
 <header>
-<h1>WireClaw</h1>
+<h1>DaisyClaw</h1>
 <span class="ver" id="hdr-ver"></span>
 </header>
 <nav>
@@ -648,6 +830,9 @@ nav button{padding:0.4rem 0.6rem;font-size:0.8rem}
 <button onclick="showTab('devices')">Devices</button>
 <button onclick="showTab('rules')">Rules</button>
 <button onclick="showTab('status')">Status</button>
+<button onclick="showTab('chat')">Chat</button>
+<button onclick="showTab('hid')">HID</button>
+<button onclick="showTab('update')">Update</button>
 </nav>
 
 <div id="config" class="tab active">
@@ -657,27 +842,21 @@ nav button{padding:0.4rem 0.6rem;font-size:0.8rem}
 <label>WiFi Password</label>
 <input type="password" id="c_wifi_pass">
 <div class="sep"></div>
-<label>API Key</label>
+<label>Daisy+ API Key</label>
 <input type="password" id="c_api_key">
-<label>Model</label>
-<input type="text" id="c_model">
+<label>Agency</label>
+<div style="display:flex;gap:0.5rem">
+<select id="c_agency" style="flex:1"><option value="">-- Select Agency --</option></select>
+<button class="btn btn-outline" onclick="loadAgencies()" style="white-space:nowrap;padding:0.6rem 0.75rem">Load</button>
+</div>
+<p class="hint">Enter API key then click Load to fetch agencies from daisy.plus</p>
 <label>Device Name</label>
 <input type="text" id="c_device_name">
-<label>API Base URL</label>
-<input type="text" id="c_api_base_url" placeholder="http://192.168.1.x:11434/v1">
-<p class="hint">For local LLM. Leave empty for OpenRouter.</p>
 <div class="sep"></div>
 <label>NATS Host</label>
 <input type="text" id="c_nats_host">
 <label>NATS Port</label>
 <input type="number" id="c_nats_port">
-<div class="sep"></div>
-<label>Telegram Bot Token</label>
-<input type="password" id="c_telegram_token">
-<label>Telegram Chat ID</label>
-<input type="text" id="c_telegram_chat_id">
-<label>Telegram Cooldown (seconds)</label>
-<input type="number" id="c_telegram_cooldown">
 <div class="sep"></div>
 <label>Timezone</label>
 <input type="text" id="c_timezone">
@@ -717,7 +896,7 @@ nav button{padding:0.4rem 0.6rem;font-size:0.8rem}
 <div class="actions">
 <button class="btn btn-outline" onclick="loadDevices()">Refresh</button>
 </div>
-<p class="hint" style="margin-top:0.75rem">To register devices, chat with WireClaw.</p>
+<p class="hint" style="margin-top:0.75rem">To register devices, chat with DaisyClaw.</p>
 </div>
 
 <div id="rules" class="tab">
@@ -726,7 +905,7 @@ nav button{padding:0.4rem 0.6rem;font-size:0.8rem}
 <button class="btn btn-outline" onclick="loadRules()">Refresh</button>
 <button class="btn btn-danger" onclick="deleteAllRules()">Delete All</button>
 </div>
-<p class="hint" style="margin-top:0.75rem">To create rules, chat with WireClaw.</p>
+<p class="hint" style="margin-top:0.75rem">To create rules, chat with DaisyClaw.</p>
 </div>
 
 <div id="status" class="tab">
@@ -736,6 +915,77 @@ nav button{padding:0.4rem 0.6rem;font-size:0.8rem}
 <button class="btn btn-outline" onclick="loadStatus()">Refresh</button>
 <button class="btn btn-danger" onclick="reboot()">Reboot</button>
 </div>
+</div>
+</div>
+
+<div id="chat" class="tab">
+<div class="card">
+<div class="chat-box">
+<div class="chat-msgs" id="chat-msgs"></div>
+<div class="chat-input">
+<input type="text" id="chat-in" placeholder="Type a message..." onkeydown="if(event.key==='Enter')sendChat()">
+<button class="btn btn-primary" id="chat-send" onclick="sendChat()">Send</button>
+</div>
+</div>
+</div>
+</div>
+
+<div id="hid" class="tab">
+<div class="card">
+<div class="hid-section">
+<h3>Keyboard</h3>
+<div class="hid-row">
+<input type="text" id="hid-type-in" placeholder="Text to type...">
+<button class="btn btn-primary" onclick="hidType()">Type</button>
+</div>
+<div class="hid-row">
+<input type="text" id="hid-press-in" placeholder="Key combo (e.g. ctrl+c)">
+<button class="btn btn-outline" onclick="hidPress()">Press</button>
+</div>
+<div class="quick-btns">
+<button onclick="hidQuick('ctrl+c')">Ctrl+C</button>
+<button onclick="hidQuick('ctrl+v')">Ctrl+V</button>
+<button onclick="hidQuick('ctrl+a')">Ctrl+A</button>
+<button onclick="hidQuick('ctrl+z')">Ctrl+Z</button>
+<button onclick="hidQuick('alt+tab')">Alt+Tab</button>
+<button onclick="hidQuick('enter')">Enter</button>
+<button onclick="hidQuick('escape')">Esc</button>
+<button onclick="hidQuick('tab')">Tab</button>
+<button onclick="hidQuick('backspace')">Bksp</button>
+<button onclick="hidQuick('delete')">Del</button>
+</div>
+</div>
+<div class="sep"></div>
+<div class="hid-section">
+<h3>Mouse</h3>
+<div class="touchpad" id="hid-touchpad">drag to move</div>
+<div class="mouse-btns">
+<button onclick="hidClick('left')">Left Click</button>
+<button onclick="hidClick('middle')">Middle</button>
+<button onclick="hidClick('right')">Right Click</button>
+</div>
+</div>
+</div>
+</div>
+
+<div id="update" class="tab">
+<div class="card">
+<label>Current Version</label>
+<div id="ota-version" style="font-family:var(--mono);font-size:0.95rem;color:var(--accent);margin-bottom:1rem">--</div>
+<label>OTA Partition</label>
+<div id="ota-part" style="font-family:var(--mono);font-size:0.85rem;color:var(--text2);margin-bottom:1rem">--</div>
+<div class="sep"></div>
+<label>Firmware Binary (.bin)</label>
+<input type="file" id="ota-file" accept=".bin" style="width:100%;padding:0.6rem 0;color:var(--text);font-family:var(--mono);font-size:0.85rem">
+<div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;overflow:hidden;height:24px;margin-top:0.75rem">
+<div id="ota-bar" style="height:100%;width:0%;background:var(--accent);transition:width 0.2s"></div>
+</div>
+<div id="ota-pct" style="font-family:var(--mono);font-size:0.8rem;color:var(--text2);margin-top:0.25rem">0%</div>
+<div id="ota-msg" style="font-family:var(--mono);font-size:0.85rem;margin-top:0.5rem"></div>
+<div class="actions">
+<button class="btn btn-primary" onclick="uploadFirmware()">Upload &amp; Flash</button>
+</div>
+<p class="hint" style="margin-top:0.75rem">Build firmware with <code>pio run</code>. The .bin is in <code>.pio/build/&lt;env&gt;/firmware.bin</code></p>
 </div>
 </div>
 </div>
@@ -753,6 +1003,7 @@ if(id==='prompt')loadPrompt();
 if(id==='memory')loadMemory();
 if(id==='devices')loadDevices();
 if(id==='rules')loadRules();
+if(id==='update')loadOTAInfo();
 }
 function toast(msg,ok){
 var t=document.getElementById('toast');
@@ -761,19 +1012,33 @@ setTimeout(function(){t.className='toast'},2500);
 }
 function loadConfig(){
 fetch('/api/config').then(r=>r.json()).then(d=>{
-var f=['wifi_ssid','wifi_pass','api_key','model','device_name','api_base_url',
-'nats_host','nats_port','telegram_token','telegram_chat_id','telegram_cooldown','timezone'];
+var f=['wifi_ssid','wifi_pass','api_key','device_name','nats_host','nats_port','timezone'];
 f.forEach(k=>{var el=document.getElementById('c_'+k);if(el)el.value=d[k]||''});
+var sel=document.getElementById('c_agency');
+sel.dataset.stored=d.model||'';
+if(d.api_key&&!d.api_key.startsWith('****'))loadAgencies();
 }).catch(e=>toast('Failed to load config',false));
 }
 function saveConfig(){
-var f=['wifi_ssid','wifi_pass','api_key','model','device_name','api_base_url',
-'nats_host','nats_port','telegram_token','telegram_chat_id','telegram_cooldown','timezone'];
+var f=['wifi_ssid','wifi_pass','api_key','device_name','nats_host','nats_port','timezone'];
 var d={};f.forEach(k=>{d[k]=document.getElementById('c_'+k).value});
+d.model=document.getElementById('c_agency').value;
 fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify(d)}).then(r=>r.json()).then(j=>{
 toast(j.message||'Saved',j.ok!==false);
 }).catch(e=>toast('Save failed',false));
+}
+function loadAgencies(){
+var key=document.getElementById('c_api_key').value;
+if(!key||key.startsWith('...')||key.startsWith('****')){toast('Enter API key first',false);return}
+var sel=document.getElementById('c_agency');
+sel.innerHTML='<option>Loading...</option>';
+fetch('/api/chatflows?key='+encodeURIComponent(key)).then(r=>r.json()).then(flows=>{
+sel.innerHTML='<option value="">-- Select Agency --</option>';
+if(Array.isArray(flows)){flows.forEach(f=>{var o=document.createElement('option');
+o.value=f.id;o.textContent=f.name;sel.appendChild(o)});
+var s=sel.dataset.stored;if(s)sel.value=s}
+}).catch(e=>{sel.innerHTML='<option value="">Failed to load</option>';toast('Failed to load agencies',false)});
 }
 function loadPrompt(){
 fetch('/api/prompt').then(r=>r.text()).then(t=>{
@@ -806,9 +1071,8 @@ var items=[
 {l:'Heap',v:Math.round(d.heap_free/1024)+'KB / '+Math.round(d.heap_total/1024)+'KB'},
 {l:'WiFi',v:d.wifi_ssid+' ('+d.wifi_rssi+'dBm)',full:true},
 {l:'IP Address',v:d.wifi_ip,cls:'accent'},
-{l:'Model',v:d.model,full:true},
-{l:'NATS',v:d.nats},
-{l:'Telegram',v:d.telegram}
+{l:'Agency',v:d.agency||'not set',full:true},
+{l:'NATS',v:d.nats}
 ];
 var h='';items.forEach(i=>{
 h+='<div class="status-item'+(i.full?' full':'')+'"><div class="label">'+i.l+
@@ -882,12 +1146,199 @@ fetch('/api/reboot',{method:'POST'}).then(()=>{
 toast('Rebooting...',true);
 }).catch(()=>toast('Rebooting...',true));
 }
+function loadOTAInfo(){
+fetch('/api/status').then(r=>r.json()).then(d=>{
+document.getElementById('ota-version').textContent='v'+d.version;
+document.getElementById('ota-part').textContent=d.ota_partition||'unknown';
+}).catch(()=>{});
+}
+function uploadFirmware(){
+var f=document.getElementById('ota-file').files[0];
+if(!f){toast('Select a .bin file first',false);return}
+if(!confirm('Upload '+f.name+' ('+Math.round(f.size/1024)+'KB) and flash?'))return;
+var fd=new FormData();fd.append('firmware',f);
+var xhr=new XMLHttpRequest();
+xhr.open('POST','/api/ota');
+xhr.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);
+document.getElementById('ota-bar').style.width=p+'%';
+document.getElementById('ota-pct').textContent=p+'%'}};
+xhr.onload=function(){
+var msg=document.getElementById('ota-msg');
+try{var j=JSON.parse(xhr.responseText);
+if(j.ok){msg.style.color='var(--accent)';msg.textContent=j.message;
+setTimeout(function(){window.location.reload()},10000)}
+else{msg.style.color='var(--red)';msg.textContent='Error: '+(j.error||'Unknown')}}
+catch(e){msg.style.color='var(--red)';msg.textContent='Error: '+xhr.statusText}};
+xhr.onerror=function(){document.getElementById('ota-msg').style.color='var(--red)';
+document.getElementById('ota-msg').textContent='Upload failed (network error)'};
+document.getElementById('ota-msg').textContent='';
+document.getElementById('ota-bar').style.width='0%';
+document.getElementById('ota-pct').textContent='0%';
+xhr.send(fd);
+}
+/* ---- Chat ---- */
+function sendChat(){
+var inp=document.getElementById('chat-in');
+var msg=inp.value.trim();
+if(!msg)return;
+inp.value='';
+var msgs=document.getElementById('chat-msgs');
+var btn=document.getElementById('chat-send');
+msgs.innerHTML+='<div class="chat-msg user">'+escHtml(msg)+'</div>';
+msgs.innerHTML+='<div class="chat-msg thinking" id="chat-thinking">Thinking...</div>';
+msgs.scrollTop=msgs.scrollHeight;
+btn.disabled=true;
+fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({message:msg})}).then(r=>r.json()).then(j=>{
+var th=document.getElementById('chat-thinking');
+if(th)th.remove();
+if(j.ok){msgs.innerHTML+='<div class="chat-msg assistant">'+escHtml(j.response)+'</div>'}
+else{msgs.innerHTML+='<div class="chat-msg assistant" style="color:var(--red)">Error: '+(j.error||'unknown')+'</div>'}
+msgs.scrollTop=msgs.scrollHeight;
+btn.disabled=false;
+}).catch(e=>{
+var th=document.getElementById('chat-thinking');
+if(th)th.remove();
+msgs.innerHTML+='<div class="chat-msg assistant" style="color:var(--red)">Network error</div>';
+msgs.scrollTop=msgs.scrollHeight;
+btn.disabled=false;
+});
+}
+function escHtml(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+/* ---- HID ---- */
+function hidType(){
+var t=document.getElementById('hid-type-in').value;
+if(!t)return;
+fetch('/api/hid/type',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({text:t})}).then(r=>r.json()).then(j=>{
+toast(j.ok?'Typed':'Failed',j.ok!==false);
+}).catch(e=>toast('Failed',false));
+}
+function hidPress(){
+var c=document.getElementById('hid-press-in').value;
+if(!c)return;
+fetch('/api/hid/press',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({combo:c})}).then(r=>r.json()).then(j=>{
+toast(j.ok?'Pressed':'Failed',j.ok!==false);
+}).catch(e=>toast('Failed',false));
+}
+function hidQuick(combo){
+fetch('/api/hid/press',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({combo:combo})}).then(r=>r.json()).then(j=>{
+toast(j.ok?combo:'Failed',j.ok!==false);
+}).catch(e=>toast('Failed',false));
+}
+function hidClick(btn){
+fetch('/api/hid/click',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({button:btn})}).then(r=>r.json()).then(j=>{
+toast(j.ok?btn+' click':'Failed',j.ok!==false);
+}).catch(e=>toast('Failed',false));
+}
+(function(){
+var pad=document.getElementById('hid-touchpad');
+if(!pad)return;
+var dragging=false,lastX=0,lastY=0,lastSend=0;
+function onStart(e){
+dragging=true;
+var p=getPos(e);lastX=p.x;lastY=p.y;lastSend=Date.now();
+e.preventDefault();
+}
+function onMove(e){
+if(!dragging)return;
+var now=Date.now();
+if(now-lastSend<50)return;
+var p=getPos(e);
+var dx=Math.round(p.x-lastX);
+var dy=Math.round(p.y-lastY);
+if(dx===0&&dy===0)return;
+lastX=p.x;lastY=p.y;lastSend=now;
+fetch('/api/hid/mouse',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({dx:dx,dy:dy})}).catch(function(){});
+e.preventDefault();
+}
+function onEnd(){dragging=false}
+function getPos(e){
+if(e.touches&&e.touches.length>0)return{x:e.touches[0].clientX,y:e.touches[0].clientY};
+return{x:e.clientX,y:e.clientY};
+}
+pad.addEventListener('mousedown',onStart);
+pad.addEventListener('mousemove',onMove);
+pad.addEventListener('mouseup',onEnd);
+pad.addEventListener('mouseleave',onEnd);
+pad.addEventListener('touchstart',onStart,{passive:false});
+pad.addEventListener('touchmove',onMove,{passive:false});
+pad.addEventListener('touchend',onEnd);
+})();
 loadConfig();
 fetch('/api/status').then(r=>r.json()).then(d=>{
 document.getElementById('hdr-ver').textContent='v'+d.version;
 }).catch(()=>{});
 </script>
 </body></html>)rawhtml";
+
+/*============================================================================
+ * Chatflows Proxy (daisy.plus API)
+ *============================================================================*/
+
+static void handleGetChatflows() {
+    String key = server.arg("key");
+    if (key.length() == 0) key = cfg_api_key;
+    if (key.length() == 0) {
+        server.send(400, "application/json", "{\"error\":\"no api key\"}");
+        return;
+    }
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(10);
+
+    if (!client.connect("daisy.plus", 443)) {
+        server.send(502, "application/json", "{\"error\":\"connect failed\"}");
+        return;
+    }
+
+    client.printf("GET /api/v1/chatflows HTTP/1.1\r\n"
+                  "Host: daisy.plus\r\n"
+                  "Authorization: Bearer %s\r\n"
+                  "Connection: close\r\n\r\n", key.c_str());
+
+    unsigned long t0 = millis();
+    while (!client.available() && millis() - t0 < 10000) {
+        delay(10);
+        esp_task_wdt_reset();
+    }
+
+    /* Skip HTTP headers */
+    while (client.connected()) {
+        String line = client.readStringUntil('\n');
+        line.trim();
+        if (line.length() == 0) break;
+    }
+
+    /* Read body */
+    static char buf[4096];
+    int total = 0;
+    unsigned long last = millis();
+    while (total < (int)sizeof(buf) - 1) {
+        esp_task_wdt_reset();
+        int avail = client.available();
+        if (avail > 0) {
+            int rd = client.readBytes(buf + total, min(avail, (int)sizeof(buf) - 1 - total));
+            total += rd;
+            last = millis();
+        } else if (!client.connected()) {
+            break;
+        } else if (millis() - last > 5000) {
+            break;
+        } else {
+            delay(10);
+        }
+    }
+    buf[total] = '\0';
+    client.stop();
+
+    server.send(200, "application/json", buf);
+}
 
 /*============================================================================
  * Setup & Loop
@@ -909,6 +1360,7 @@ void webConfigSetup() {
 
     server.on("/api/config", HTTP_GET, handleGetConfig);
     server.on("/api/config", HTTP_POST, handlePostConfig);
+    server.on("/api/chatflows", HTTP_GET, handleGetChatflows);
     server.on("/api/prompt", HTTP_GET, handleGetPrompt);
     server.on("/api/prompt", HTTP_POST, handlePostPrompt);
     server.on("/api/memory", HTTP_GET, handleGetMemory);
@@ -919,6 +1371,16 @@ void webConfigSetup() {
     server.on("/api/rules", HTTP_GET, handleGetRules);
     server.on("/api/rules/delete", HTTP_POST, handleDeleteRule);
     server.on("/api/reboot", HTTP_POST, handleReboot);
+    server.on("/api/ota", HTTP_POST, handleOTAComplete, handleOTAUpload);
+
+    /* Chat API */
+    server.on("/api/chat", HTTP_POST, handleApiChat);
+
+    /* HID API */
+    server.on("/api/hid/type", HTTP_POST, handleHidType);
+    server.on("/api/hid/press", HTTP_POST, handleHidPress);
+    server.on("/api/hid/mouse", HTTP_POST, handleHidMouse);
+    server.on("/api/hid/click", HTTP_POST, handleHidClick);
 
     server.begin();
     Serial.printf("WebConfig: http://%s/\n", WiFi.localIP().toString().c_str());
